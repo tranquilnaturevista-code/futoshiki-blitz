@@ -46,14 +46,18 @@ def geometry(n):
                 ))
         units = [tuple(r * n + c for c in range(n)) for r in range(n)]
         units += [tuple(r * n + c for r in range(n)) for c in range(n)]
-        g = (peers, units)
+        # Cache the per-cell unit indices too: rebuilding them for every
+        # puzzle in a batch is pure overhead, they only depend on n.
+        row_unit = [c // n for c in range(n * n)]
+        col_unit = [n + c % n for c in range(n * n)]
+        g = (peers, units, row_unit, col_unit)
         _GEOMETRY[n] = g
     return g
 
 
 def solve(n, givens, inequalities):
     """Return the solved domains (each a single bit), row-major."""
-    peers, units = geometry(n)
+    peers, units, row_unit, col_unit = geometry(n)
     ncells = n * n
     full = (1 << n) - 1
     gt = [[] for _ in range(ncells)]  # gt[a]: cells that must exceed a
@@ -62,14 +66,21 @@ def solve(n, givens, inequalities):
         gt[a].append(b)
         lt[b].append(a)
     deg = [len(gt[c]) + len(lt[c]) for c in range(ncells)]
-    row_unit = [c // n for c in range(ncells)]
-    col_unit = [n + c % n for c in range(ncells)]
     pop = POP
     lo_tab = LO
     hi_tab = HI
     nunits = 2 * n
 
     def propagate(dom, stack, dirty):
+        # Bind closure tables to locals: propagate is the hot loop, and
+        # local lookups beat closure (LOAD_DEREF) lookups on every cell.
+        peers_l = peers
+        gt_l = gt
+        lt_l = lt
+        row_l = row_unit
+        col_l = col_unit
+        units_l = units
+        full_l = full
         inq = bytearray(ncells)
         sing_done = bytearray(ncells)
         lo_done = [-1] * ncells
@@ -86,13 +97,13 @@ def solve(n, givens, inequalities):
                 if not d & (d - 1) and not sing_done[c]:  # singleton
                     sing_done[c] = 1
                     keep = ~d
-                    for p in peers[c]:
+                    for p in peers_l[c]:
                         pd = dom[p]
                         if pd & d:
                             pd &= keep
                             dom[p] = pd
-                            dirty[row_unit[p]] = 1
-                            dirty[col_unit[p]] = 1
+                            dirty[row_l[p]] = 1
+                            dirty[col_l[p]] = 1
                             if not pd:
                                 return False
                             if not inq[p]:
@@ -102,13 +113,13 @@ def solve(n, givens, inequalities):
                 if lo > lo_done[c]:
                     lo_done[c] = lo
                     keep = ~((1 << (lo + 1)) - 1)  # keep values above lo
-                    for g in gt[c]:
+                    for g in gt_l[c]:
                         gd = dom[g]
                         ng = gd & keep
                         if ng != gd:
                             dom[g] = ng
-                            dirty[row_unit[g]] = 1
-                            dirty[col_unit[g]] = 1
+                            dirty[row_l[g]] = 1
+                            dirty[col_l[g]] = 1
                             if not ng:
                                 return False
                             if not inq[g]:
@@ -118,25 +129,24 @@ def solve(n, givens, inequalities):
                 if hi < hi_done[c]:
                     hi_done[c] = hi
                     keep = (1 << hi) - 1  # keep values below hi
-                    for l in lt[c]:
+                    for l in lt_l[c]:
                         ld = dom[l]
                         nl = ld & keep
                         if nl != ld:
                             dom[l] = nl
-                            dirty[row_unit[l]] = 1
-                            dirty[col_unit[l]] = 1
+                            dirty[row_l[l]] = 1
+                            dirty[col_l[l]] = 1
                             if not nl:
                                 return False
                             if not inq[l]:
                                 inq[l] = 1
                                 stack.append(l)
             # Hidden singles: a value fitting one cell of a unit goes there.
-            placed = None
             for ui in range(nunits):
                 if not dirty[ui]:
                     continue
                 dirty[ui] = 0
-                unit = units[ui]
+                unit = units_l[ui]
                 once = 0
                 twice = 0
                 sing = 0
@@ -146,7 +156,7 @@ def solve(n, givens, inequalities):
                     once |= d
                     if not d & (d - 1):
                         sing |= d
-                if once != full:
+                if once != full_l:
                     return False  # some value has no cell left in this unit
                 hidden = once & ~twice & ~sing
                 while hidden:
@@ -154,17 +164,15 @@ def solve(n, givens, inequalities):
                     hidden ^= bit
                     for c in unit:
                         if dom[c] & bit:
-                            if placed is None:
-                                placed = {}
-                            prev = placed.get(c)
-                            if prev is not None:
-                                if prev != bit:
-                                    return False
-                            else:
-                                placed[c] = bit
+                            # No placed-dict needed: dom[c] is set to bit
+                            # at once, so a conflicting hidden single for
+                            # the same cell cannot match it again here;
+                            # the re-dirtied unit then fails the once!=full
+                            # check above on the next pass.
+                            if dom[c] != bit:
                                 dom[c] = bit
-                                dirty[row_unit[c]] = 1
-                                dirty[col_unit[c]] = 1
+                                dirty[row_l[c]] = 1
+                                dirty[col_l[c]] = 1
                                 if not inq[c]:
                                     inq[c] = 1
                                     stack.append(c)
@@ -235,8 +243,9 @@ def run_batch(data):
         dom = solve(n, givens, inequalities)
         for r in range(n):
             base = r * n
-            append(" ".join(VAL[dom[base + c]]
-                            for c in range(n)))
+            # map over a slice with the C-level __getitem__ beats a
+            # generator expression for building each output row.
+            append(" ".join(map(VAL.__getitem__, dom[base:base + n])))
     return ("\n".join(out) + "\n").encode()
 
 
